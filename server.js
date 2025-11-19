@@ -1,10 +1,73 @@
 const express = require('express');
-const got = require('got');
+const http = require('http');
+const httpProxy = require('http-proxy');
+const gotModule = require('got'); // handle both ESM and CJS exports
+const got = gotModule.default || gotModule;
 const cheerio = require('cheerio');
 const { URL } = require('url');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+const HOST = process.env.HOST || '0.0.0.0';
+
+// create an http-proxy instance configured for ws and http
+const wsProxy = httpProxy.createProxyServer({
+  ws: true,
+  changeOrigin: true,
+  secure: false // don't fail on self-signed target certs; remove in production if not needed
+});
+wsProxy.on('error', (err, req, res) => {
+  console.error('WebSocket proxy error', err && err.message);
+  // If it's an HTTP request, respond; if it's an upgrade socket, socket will be closed by proxy
+  try {
+    if (res && !res.headersSent) {
+      res.writeHead(502);
+      res.end('WebSocket proxy error');
+    }
+  } catch (e) {}
+});
+
+// ----- NEW MIDDLEWARE: map plain paths back to proxied target based on Referer -----
+// If the browser requests a path like "/apps/..." (not /proxy, /ws, /sse), try to reconstruct
+// the intended target URL from the Referer (which should contain the ?url=<original> param).
+// Then redirect the client to /proxy?url=<reconstructed-target> so the proxy handles it.
+app.use((req, res, next) => {
+  // allow explicit proxy/ws/sse routes and root/health to pass through
+  if (req.path === '/' || req.path.startsWith('/proxy') || req.path.startsWith('/ws') || req.path.startsWith('/sse')) {
+    return next();
+  }
+
+  // If the request already looks like an absolute proxied URL (contains ?url=), skip
+  if (req.query && req.query.url) return next();
+
+  const referer = req.get('referer') || req.get('referrer');
+  if (!referer) {
+    // no referer to infer the original target from — fallthrough to next handler (likely 404)
+    return next();
+  }
+
+  try {
+    const refUrl = new URL(referer);
+    // Expect referer to be something like https://preview/.../proxy?url=<orig>
+    const orig = refUrl.searchParams.get('url');
+    if (!orig) return next();
+
+    // Compute the full target URL by resolving the requested path against the original page URL
+    // Use the original URL as base (so relative and root-relative paths both work)
+    const base = new URL(orig);
+    // req.originalUrl includes query string. Use pathname+search as requested.
+    const requested = req.originalUrl; // includes leading '/'
+    const target = new URL(requested, base).toString();
+
+    // Redirect the browser to the proxy endpoint for that target
+    const proxied = '/proxy?url=' + encodeURIComponent(target);
+    return res.redirect(302, proxied);
+  } catch (e) {
+    // parsing failed: fallthrough
+    return next();
+  }
+});
+// ----- END middleware -----------------------------------------------------------
 
 // Utility: build proxied path for a target URL
 function toProxyPath(targetUrl) {
@@ -13,7 +76,9 @@ function toProxyPath(targetUrl) {
 
 // Rewrite a URL (relative or absolute) to proxied URL based on the page's baseUrl
 function rewriteAttr(attrValue, baseUrl) {
-  if (!attrValue || attrValue.trim().startsWith('data:') || attrValue.trim().startsWith('javascript:')) return attrValue;
+  if (!attrValue) return attrValue;
+  const low = attrValue.trim();
+  if (low.startsWith('data:') || low.startsWith('javascript:')) return attrValue;
   try {
     const absolute = new URL(attrValue, baseUrl).toString();
     return toProxyPath(absolute);
@@ -22,16 +87,24 @@ function rewriteAttr(attrValue, baseUrl) {
   }
 }
 
-// Inject client-side proxy helper that intercepts fetch/XHR/forms/history
+// Inject client-side proxy helper that intercepts fetch/XHR/forms/history and WebSocket
 function injectionScript() {
   return `
 (function(){
+  // Unregister service workers to avoid them intercepting requests on the preview domain
+  try {
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.getRegistrations().then(function(regs){
+        regs.forEach(function(r){ try { r.unregister(); } catch(e){} });
+      }).catch(function(){});
+    }
+  } catch(e){}
+
   // Turn any URL into a proxied URL relative to this proxy's endpoint
   function proxify(inputUrl){
     try {
       var absolute = new URL(inputUrl, location.href).toString();
     } catch(e) {
-      // if inputUrl is a Request object or a relative form action, fallback to the href
       absolute = inputUrl;
     }
     return '/proxy?url=' + encodeURIComponent(absolute);
@@ -64,7 +137,6 @@ function injectionScript() {
       if (form && form.action) {
         form.action = proxify(form.action);
       } else if (form && !form.action) {
-        // if relative action, set absolute proxied URL
         form.action = proxify(location.href);
       }
     } catch(err){}
@@ -85,6 +157,27 @@ function injectionScript() {
     }
     return _replace.apply(this, [state, title, url]);
   };
+
+  // Wrap WebSocket to go through the server's /ws endpoint.
+  try {
+    var _WS = window.WebSocket;
+    function makeProxiedWS(url, protocols){
+      try {
+        var absolute = new URL(url, location.href).toString();
+      } catch(e) {
+        absolute = url;
+      }
+      var proxied = '/ws?url=' + encodeURIComponent(absolute);
+      // Pass protocols through if provided
+      return protocols ? new _WS(proxied, protocols) : new _WS(proxied);
+    }
+    // preserve static properties
+    makeProxiedWS.CONNECTING = _WS.CONNECTING;
+    makeProxiedWS.OPEN = _WS.OPEN;
+    makeProxiedWS.CLOSING = _WS.CLOSING;
+    makeProxiedWS.CLOSED = _WS.CLOSED;
+    window.WebSocket = makeProxiedWS;
+  } catch(e){ /* ignore if WebSocket not available */ }
 
   // Helpful global for debugging
   window.__proxify = proxify;
@@ -107,9 +200,11 @@ app.get('/proxy', async (req, res) => {
         // forward client headers that make sense; consider forwarding cookies from user to target
         'user-agent': req.get('user-agent') || 'mirror-proxy',
         'accept-language': req.get('accept-language') || 'en-US',
-        'accept': req.get('accept') || '*/*'
+        'accept': req.get('accept') || '*/*',
+        // forward origin/referrer maybe needed by some services
+        'referer': req.get('referer') || '',
+        'origin': req.get('origin') || ''
       },
-      // set a reasonable timeout in production
       timeout: { request: 20000 }
     });
   } catch (err) {
@@ -123,9 +218,7 @@ app.get('/proxy', async (req, res) => {
     return res.status(fetched.statusCode).send();
   }
 
-  // Copy most headers (content-type, caching headers), but be careful with set-cookie/domain
   const contentType = fetched.headers['content-type'] || '';
-  // Remove hop-by-hop headers or those that leak internal info; here keep it minimal
   ['connection','keep-alive','transfer-encoding','content-encoding','content-length'].forEach(h => {
     delete fetched.headers[h];
   });
@@ -181,18 +274,22 @@ app.get('/proxy', async (req, res) => {
 
     // Return rewritten HTML
     const out = $.html({ decodeEntities: false });
-    // Set some headers
     if (fetched.headers['cache-control']) res.set('cache-control', fetched.headers['cache-control']);
     res.set('content-type', 'text/html; charset=utf-8');
     return res.status(fetched.statusCode || 200).send(out);
   }
 
   // Non-HTML: stream/mirror content-type
-  // Forward content-type and other safe headers
   Object.keys(fetched.headers).forEach(h => {
     if (!['content-length'].includes(h)) res.set(h, fetched.headers[h]);
   });
   res.status(fetched.statusCode || 200).send(fetched.body);
+});
+
+// SSE endpoint proxy helper (optional but useful)
+app.get('/sse', (req, res) => {
+  // You can implement a server-side EventSource proxy here if needed.
+  res.status(501).send('SSE proxy not implemented');
 });
 
 // Optional health check
@@ -200,6 +297,35 @@ app.get('/', (req, res) => {
   res.send('Simple mirror proxy. Use /proxy?url=https://example.com');
 });
 
-app.listen(PORT, () => {
-  console.log('Mirror proxy listening on', PORT);
+// Create http server from express app so we can handle 'upgrade' for websockets
+const server = http.createServer(app);
+
+// WebSocket upgrade handler. Clients should connect to /ws?url=<target-ws-or-wss-url>
+server.on('upgrade', (req, socket, head) => {
+  try {
+    // parse the target from the request query string
+    // req.url is like "/ws?url=https%3A%2F%2Fexample.com%2Fsocket"
+    const parsed = new URL(req.url, 'http://example.local'); // base is dummy
+    const target = parsed.searchParams.get('url');
+    if (!target) {
+      socket.write('HTTP/1.1 400 Bad Request\r\n\r\nMissing url');
+      socket.destroy();
+      return;
+    }
+
+    // Proxy the websocket to the actual target
+    wsProxy.ws(req, socket, head, { target: target, changeOrigin: true }, (err) => {
+      if (err) {
+        try { socket.destroy(); } catch(e){}
+      }
+    });
+  } catch (err) {
+    console.error('Upgrade handling error', err && err.message);
+    try { socket.destroy(); } catch(e){}
+  }
+});
+
+// Start listening
+server.listen(PORT, HOST, () => {
+  console.log('Mirror proxy listening on', HOST + ':' + PORT);
 });
